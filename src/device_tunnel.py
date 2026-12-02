@@ -16,20 +16,25 @@ class OwnedFdTcpTunnel(RemotePairingTcpTunnel):
         loop = asyncio.get_running_loop()
         fd = self.tun.fileno()
         size = self.tun.mtu + len(LOOPBACK_HEADER)
-        while True:
-            ready = loop.create_future()
-            def readable():
-                if not ready.done():
-                    ready.set_result(None)
-            loop.add_reader(fd, readable)
-            try:
-                await ready
-            finally:
-                loop.remove_reader(fd)
-            packet = self.tun.read(size)
-            if not packet.startswith(LOOPBACK_HEADER):
-                raise RuntimeError('Invalid TUN packet header')
-            await self.send_packet_to_device(packet[len(LOOPBACK_HEADER):])
+        try:
+            while True:
+                ready = loop.create_future()
+                def readable():
+                    if not ready.done():
+                        ready.set_result(None)
+                loop.add_reader(fd, readable)
+                try:
+                    await ready
+                finally:
+                    loop.remove_reader(fd)
+                packet = self.tun.read(size)
+                if not packet.startswith(LOOPBACK_HEADER):
+                    raise RuntimeError('Invalid TUN packet header')
+                await self.send_packet_to_device(packet[len(LOOPBACK_HEADER):])
+        except (ConnectionResetError, OSError) as exc:
+            logger = getattr(self, '_logger', None)
+            if logger is not None:
+                logger.warning('got %s in %s', type(exc).__name__, asyncio.current_task().get_name())
 
 
 class CoreDeviceTunnelProxy(BaseProxy):
@@ -43,4 +48,9 @@ class CoreDeviceTunnelProxy(BaseProxy):
             yield TunnelResult(tunnel.tun.name, parameters['serverAddress'],
                                parameters['serverRSDPort'], TunnelProtocol.TCP, tunnel)
         finally:
-            await tunnel.stop_tunnel()
+            try:
+                await tunnel.stop_tunnel()
+            finally:
+                if tunnel.tun is not None:
+                    tunnel.tun.close()
+                    tunnel.tun = None

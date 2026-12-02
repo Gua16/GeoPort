@@ -21,11 +21,54 @@ class TunnelTests(unittest.TestCase):
         with self.assertLogs('GeoPort',level='ERROR'):
             thread=main._start_tunnel(worker)
             thread.join(2)
-        try:
-            with self.assertRaisesRegex(main.LocationError,'cleanup failed: close failed'):
-                main._stop_tunnels()
-        finally:
-            thread.geoport_failure=None
+        with self.assertRaisesRegex(main.LocationError,'cleanup failed: close failed'):
+            main._stop_tunnels()
+        # Dead failed tunnel threads must be evicted so subsequent retries/reconnects are never poisoned.
+        self.assertEqual(main.tunnel_threads, [])
+        main._stop_tunnels()
+
+    def test_auto_exit_exits_and_resumes_remoted_even_when_device_and_tunnel_are_dead(self):
+        def dead_tunnel():
+            main._publish_tunnel(SimpleNamespace(address='::1', port=1234))
+            raise ConnectionResetError('Connection lost')
+        with self.assertLogs('GeoPort', level='ERROR'):
+            thread = main._start_tunnel(dead_tunnel)
+            thread.join(2)
+        from page_sessions import PageSessions
+        pages = PageSessions(lambda: None)
+        with patch.object(main, 'page_sessions', pages), \
+             patch.object(main.location_service, 'shutdown_cleanup', side_effect=OSError('broken pipe')), \
+             patch.object(main, 'resume_remoted_if_required') as resume, \
+             patch.object(main.threading, 'Thread') as exit_thread, \
+             patch.object(main.os, '_exit') as exit_process, \
+             self.assertLogs('GeoPort', level='WARNING'):
+            main.auto_exit_service('macOS system will sleep')
+        self.assertEqual(main.tunnel_threads, [])
+        self.assertFalse(pages.opened('late'))
+        resume.assert_called_once()
+        self.assertEqual(exit_thread.call_args.kwargs['name'], 'GeoPort-exit')
+        exit_thread.return_value.start.assert_called_once()
+        exit_process.assert_not_called()
+
+    def test_connect_device_recovers_after_previous_tunnel_dropped(self):
+        def dead_tunnel():
+            main._publish_tunnel(SimpleNamespace(address='::1', port=1234))
+            raise ConnectionResetError('Connection lost')
+        with self.assertLogs('GeoPort', level='ERROR'):
+            thread = main._start_tunnel(dead_tunnel)
+            thread.join(2)
+        client = main.app.test_client()
+        mock_lockdown = MagicMock()
+        with patch.object(main, 'check_developer_mode', return_value=True), \
+             patch.object(main, 'create_using_usbmux', return_value=mock_lockdown), \
+             patch.object(main, 'start_tcp_tunnel_thread',
+                          side_effect=lambda _ld: setattr(main, 'rsd_host', '::1') or setattr(main, 'rsd_port', '5555')), \
+             patch.object(main, 'check_rsd_data', return_value=True):
+            response = client.post('/connect_device', json={
+                'udid': 'fake', 'connType': 'USB', 'ios_version': '27.3'})
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(main.location_service.state()['device_connection']['udid'], 'fake')
+        main.location_service.shutdown_cleanup()
     def setUp(self):
         main._stop_tunnels()
 

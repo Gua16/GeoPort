@@ -67,7 +67,7 @@
     <section id="preferences-panel" class="preferences-panel" role="tabpanel" aria-labelledby="preferences-tab" hidden>
       <div class="section-heading"><h2>设置</h2><p>保留你的工作习惯，配置只保存在本机。</p></div>
       <div class="card preference-card"><h3>启动界面</h3><label for="startup-mode">下次打开 GeoPort 时显示</label><select id="startup-mode"><option value="lite">简洁模式 · 离线界面</option><option value="map">地图模式 · 在线功能</option></select><p class="hint">切换界面不会改变或清除设备的定位。地图选点、搜索和路线功能需要相应网络服务。</p></div>
-      <div class="card preference-card"><h3>配置与退出</h3><p class="card-description">基准、半径和最近 5 条记录会自动恢复。</p><p class="hint">关闭最后一个 GeoPort 页面后，服务将在 120 秒后停止模拟并退出。期间重新打开页面会取消退出。</p><p class="hint">“退出 GeoPort”会立即停止模拟并释放设备连接，再尝试关闭当前页面。</p></div>
+      <div class="card preference-card"><h3>配置与退出</h3><p class="card-description">基准、半径和最近 5 条记录会自动恢复。</p><p class="hint">关闭最后一个 GeoPort 页面后，服务将在 120 秒后停止模拟并退出；电脑合盖休眠时也会自动清理并退出服务。</p><p class="hint">“退出 GeoPort”会立即停止模拟并释放设备连接，再尝试关闭当前页面。</p></div>
     </section>
   </main>
   <footer class="app-footer"><div class="shell footer-inner"><p>配置保存在本机 <span aria-hidden="true">·</span> 重启不会自动定位</p><button id="quit">退出 GeoPort</button></div></footer>

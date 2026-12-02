@@ -162,3 +162,34 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.device.closes,1)
         self.service.stop()
         self.assertEqual(self.device.opens,1)
+
+    def test_shutdown_cleanup_ignores_dead_device_errors_and_busy_lock(self):
+        self.service.apply({'lat': 1, 'lng': 2})
+        self.device.fail_clear = True
+        self.service.shutdown_cleanup(timeout=1)
+        state = self.service.state()
+        self.assertIsNone(state['device_connection'])
+        self.assertIsNone(state['current_location'])
+        self.assertEqual(state['location_status'], 'idle')
+
+        # Even when an operation lock is held by a stuck socket, shutdown_cleanup does not deadlock.
+        self.service.connected({'udid': 'stuck'})
+        self.service._operation.acquire()
+        try:
+            self.service.shutdown_cleanup(timeout=0.05)
+            self.assertIsNone(self.service.state()['device_connection'])
+        finally:
+            self.service._operation.release()
+
+    def test_submit_timeout_fails_instead_of_hanging(self):
+        self.device.release = threading.Event()
+        try:
+            with self.assertRaisesRegex(LocationError, 'timed out'):
+                self.service._ensure_worker()
+                self.service._submit('set', {'lat': 1, 'lng': 2}, timeout=0.05)
+            self.assertEqual(self.service.state()['location_status'], 'failed')
+            self.assertIsNone(self.service.state()['device_connection'])
+        finally:
+            self.device.release.set()
+            if self.service._thread:
+                self.service._thread.join(2)

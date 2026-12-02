@@ -26,6 +26,7 @@ from settings import SettingsStore
 from flask import Flask, jsonify, render_template, request, redirect, Response, stream_with_context
 import uuid
 from page_sessions import PageSessions
+from sleep_watcher import SleepWatcher
 from device_tunnel import CoreDeviceTunnelProxy
 from urllib3.exceptions import InsecureRequestWarning, ConnectionError
 from contextlib import asynccontextmanager
@@ -916,24 +917,41 @@ def _tunnel_stop_requested():
     return event.is_set() if event else terminate_tunnel_thread
 
 
-def _stop_tunnels():
+def _stop_tunnels(ignore_errors=False, join_timeout=10):
     global terminate_tunnel_thread, rsd_host, rsd_port, rsd_data, lockdown
     terminate_tunnel_thread = True
     for thread in tunnel_threads:
         thread.geoport_stop_event.set()
+    alive = []
+    cleanup_failure = None
     for thread in tunnel_threads:
-        thread.join(timeout=10)
+        thread.join(timeout=join_timeout)
         if thread.is_alive():
-            raise LocationError('Previous device tunnel is still closing; retry after it exits')
-        if (thread.geoport_failure is not None and thread.geoport_ready.done()
-                and thread.geoport_ready.exception() is None):
-            raise LocationError(f'Device tunnel cleanup failed: {thread.geoport_failure}', 502) from thread.geoport_failure
-    tunnel_threads.clear()
+            alive.append(thread)
+        elif (cleanup_failure is None and thread.geoport_failure is not None
+              and thread.geoport_ready.done()
+              and thread.geoport_ready.exception() is None):
+            cleanup_failure = thread.geoport_failure
+    tunnel_threads[:] = alive
     rsd_data_map.clear()
     rsd_host = rsd_port = rsd_data = None
     if lockdown is not None:
-        lockdown.close()
-        lockdown = None
+        try:
+            lockdown.close()
+        except Exception:
+            logger.exception('Could not close device lockdown connection')
+        finally:
+            lockdown = None
+    if alive:
+        if ignore_errors:
+            logger.warning('Previous device tunnel did not exit within timeout during shutdown')
+        else:
+            raise LocationError('Previous device tunnel is still closing; retry after it exits')
+    if cleanup_failure is not None:
+        if ignore_errors:
+            logger.warning('Ignoring device tunnel cleanup failure during shutdown: %s', cleanup_failure)
+        else:
+            raise LocationError(f'Device tunnel cleanup failed: {cleanup_failure}', 502) from cleanup_failure
 
 
 def _start_tunnel(target, arguments=()):
@@ -1018,8 +1036,8 @@ def connect_device():
     version = data.get('ios_version')
     if not isinstance(version, str) or not re.fullmatch(r'\d+(?:\.\d+){0,2}', version):
         raise ValueError('A valid iOS version is required')
-    with location_service.connection_change():
-        _stop_tunnels()
+    with location_service.connection_change(ignore_stop_errors=True):
+        _stop_tunnels(ignore_errors=True)
         try:
             response = connect_device_legacy()
             payload = response.get_json()
@@ -1037,7 +1055,7 @@ def connect_device():
                                         'ios_version': version})
             return response
         except Exception as exc:
-            _stop_tunnels()
+            _stop_tunnels(ignore_errors=True)
             raise LocationError(f'Device connection failed: {exc}', 502) from exc
 
 
@@ -1312,18 +1330,47 @@ def cancel_async_tasks():
 
 
 
-def exit_service():
-    logger.warning("Exit GeoPort")
-    with location_service.connection_change():
-        _stop_tunnels()
-    # Acknowledge first, then exit only this app process.
+def _schedule_process_exit(delay=0.25):
+    # Acknowledge first (or finish IOKit power ack), then exit only this app process.
     def finish():
-        threading.Event().wait(0.25)
+        if delay > 0:
+            threading.Event().wait(delay)
         os._exit(0)
     threading.Thread(target=finish, name='GeoPort-exit', daemon=True).start()
 
 
-page_sessions = PageSessions(exit_service)
+def exit_service():
+    logger.warning("Exit GeoPort")
+    with location_service.connection_change():
+        _stop_tunnels()
+    page_sessions.mark_closing()
+    _schedule_process_exit(0.25)
+
+
+_auto_exit_lock = threading.Lock()
+
+
+def auto_exit_service(reason='page sessions closed'):
+    with _auto_exit_lock:
+        logger.warning("Auto-exit GeoPort (%s)", reason)
+        page_sessions.mark_closing()
+        try:
+            location_service.shutdown_cleanup(logger=logger, timeout=5)
+        except Exception:
+            logger.exception('Location cleanup failed during auto-exit')
+        try:
+            _stop_tunnels(ignore_errors=True, join_timeout=5)
+        except Exception:
+            logger.exception('Tunnel cleanup failed during auto-exit')
+        try:
+            resume_remoted_if_required()
+        except Exception:
+            logger.exception('Could not resume remoted during auto-exit')
+        _schedule_process_exit(0.1)
+
+
+page_sessions = PageSessions(lambda: auto_exit_service('page sessions closed'), wall_clock=time.time)
+sleep_watcher = SleepWatcher(auto_exit_service)
 
 
 @app.route('/api/page-session')
@@ -1498,6 +1545,7 @@ if __name__ == '__main__':
     #threading.Thread(target=open_browser).start()
 
     page_sessions.watch(logger)
+    sleep_watcher.watch(logger)
     app.run(debug=False, use_reloader=False, port=chosen_port, host='127.0.0.1', threaded=True)
 
 
