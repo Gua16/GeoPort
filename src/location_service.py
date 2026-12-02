@@ -1,6 +1,6 @@
 """One device, one retained DVT session, and one acknowledged update per request."""
 import asyncio
-from concurrent.futures import Future
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
 import copy
 import queue
@@ -49,9 +49,9 @@ class LocationService:
             self._operation.release()
 
     @contextmanager
-    def connection_change(self):
+    def connection_change(self, ignore_stop_errors=False, stop_timeout=10):
         with self.operation():
-            self._stop_session()
+            self._stop_session(timeout=stop_timeout, ignore_errors=ignore_stop_errors)
             with self._state_lock:
                 self._device = None
             self._state("processing")
@@ -63,6 +63,26 @@ class LocationService:
             finally:
                 if self.state()["location_status"] == "processing":
                     self._state("idle")
+
+    def shutdown_cleanup(self, logger=None, timeout=5):
+        """Best-effort cleanup for automatic or sleep-triggered shutdown."""
+        acquired = self._operation.acquire(timeout=timeout)
+        if not acquired:
+            if logger:
+                logger.warning("Timed out waiting for active location operation during shutdown")
+            with self._state_lock:
+                self._device = None
+                self._commands = None
+                self._thread = None
+            self._state("idle")
+            return
+        try:
+            self._stop_session(timeout=timeout, ignore_errors=True, logger=logger)
+            with self._state_lock:
+                self._device = None
+            self._state("idle")
+        finally:
+            self._operation.release()
 
     def connected(self, device):
         with self._state_lock:
@@ -110,17 +130,24 @@ class LocationService:
                         commands.get_nowait()[2].set_exception(exc)
         asyncio.run(run())
 
-    def _submit(self, action, point=None):
+    def _submit(self, action, point=None, timeout=15):
         future = Future()
         with self._state_lock:
             if self._commands is None:
                 raise LocationError(self._error or "The location session is unavailable", 502)
             self._commands.put((action, point, future))
         try:
-            return future.result()
+            return future.result(timeout=timeout)
+        except FutureTimeoutError as exc:
+            with self._state_lock:
+                self._device = None
+                self._commands = None
+                self._thread = None
+            self._state("failed", error="Device location operation timed out")
+            raise LocationError("Device location operation timed out", 502) from exc
         except Exception as exc:
             if self._thread:
-                self._thread.join()
+                self._thread.join(timeout=5)
             raise LocationError(f"Device location operation failed: {exc}", 502) from exc
 
     def apply(self, point):
@@ -142,17 +169,30 @@ class LocationService:
                                                 name="GeoPort-location", daemon=True)
                 self._thread.start()
 
-    def _stop_session(self):
+    def _stop_session(self, timeout=10, ignore_errors=False, logger=None):
         if self._needs_clear and self.state()['device_connection']:
             self._ensure_worker()
-        if self._thread and self._thread.is_alive():
+        thread = self._thread
+        if thread and thread.is_alive() and self._commands is not None:
             try:
-                self._submit("stop")
+                self._submit("stop", timeout=timeout)
+            except Exception as exc:
+                if not ignore_errors:
+                    raise
+                if logger:
+                    logger.warning("Ignoring location session stop failure during cleanup: %s", exc)
             finally:
-                self._thread.join()
-        self._thread = None
-        self._commands = None
-        self._state("idle")
+                thread.join(timeout=5)
+                with self._state_lock:
+                    if self._thread is thread:
+                        self._thread = None
+                    self._commands = None
+        else:
+            with self._state_lock:
+                self._thread = None
+                self._commands = None
+        if ignore_errors or self.state()["location_status"] != "failed":
+            self._state("idle")
 
     def stop(self):
         with self.operation():

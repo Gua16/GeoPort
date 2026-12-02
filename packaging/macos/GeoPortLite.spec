@@ -43,8 +43,8 @@ else:
 app = BUNDLE(contents, name='GeoPort Lite.app', icon=str(root / 'build' / 'icons' / 'AppIcon.icns'),
              bundle_identifier='app.geoport.lite.test',
              info_plist={'CFBundleDisplayName': 'GeoPort Lite',
-                         'CFBundleShortVersionString': '0.1.4',
-                         'CFBundleVersion': '5',
+                         'CFBundleShortVersionString': '0.1.5',
+                         'CFBundleVersion': '6',
                          'CFBundleIconName': 'AppIcon',
                          'LSMinimumSystemVersion': '15.0',
                          'NSHighResolutionCapable': True})

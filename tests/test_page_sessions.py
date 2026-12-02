@@ -48,3 +48,20 @@ class PageTests(unittest.TestCase):
         self.pages.opened('a'); self.pages.closed('a')
         self.now = 119; self.pages.closed('a')
         self.now = 120; self.assertTrue(self.pages.poll())
+
+    def test_wall_clock_counts_sleep_toward_grace_and_mark_closing_blocks_reopen(self):
+        mono = [0.0]
+        wall = [1000.0]
+        shutdown = Mock()
+        pages = PageSessions(shutdown, grace=120, clock=lambda: mono[0], wall_clock=lambda: wall[0])
+        pages.opened('a')
+        pages.closed('a')
+        # Simulate macOS sleep: monotonic clock pauses at 10s, wall clock advances 300s.
+        mono[0] = 10.0
+        wall[0] = 1300.0
+        self.assertTrue(pages.poll())
+        shutdown.assert_called_once()
+
+        pages2 = PageSessions(Mock(), grace=120, clock=lambda: 0.0, wall_clock=lambda: 0.0)
+        pages2.mark_closing()
+        self.assertFalse(pages2.opened('late'))
